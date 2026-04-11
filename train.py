@@ -1,23 +1,3 @@
-"""
-DDPM Training Loop — PJME 24-hour Load Sequences
-=================================================
-Trains the UNet1D denoising network using the simplified DDPM objective:
-
-    L = E_{t, x_0, ε} [ || ε - f_θ(x_t, t) ||² ]
-
-i.e. predict the noise ε that was added during the forward process.
-
-Prerequisites (files in same directory):
-    unet1d.py         — UNet1D model definition
-    X_train.npy       — (116276, 24) normalised training windows
-    X_test.npy        — (N_test, 24)  normalised test windows
-
-Outputs:
-    checkpoints/      — model weights saved every SAVE_EVERY epochs
-    loss_curve.png    — training + validation loss plot
-    training_log.csv  — per-epoch loss history
-"""
-
 import os
 import math
 import csv
@@ -26,6 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
+from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 import matplotlib.pyplot as plt
 
 # ── Import your model ─────────────────────────────────────────────────────────
@@ -41,13 +22,16 @@ CONFIG = {
     "beta_end"   : 0.02,
 
     # Training
-    "epochs"     : 100,
-    "batch_size" : 256,       # 256 fits comfortably in most 4–8 GB GPUs
-    "lr"         : 2e-4,      # Adam default for diffusion models
+    "epochs"     : 200,
+    "batch_size" : 64,       # 256 fits comfortably in most 4–8 GB GPUs
+    "lr"         : 1e-4,      # Adam default for diffusion models
     "lr_warmup"  : 500,       # linear warmup steps (helps early stability)
 
     # Regularisation
     "grad_clip"  : 1.0,       # gradient clipping — prevents early spikes
+
+    # EMA — smooths weights for better sample quality at inference
+    "ema_decay"  : 0.9999,
 
     # Checkpointing
     "save_every" : 10,        # save checkpoint every N epochs
@@ -72,12 +56,13 @@ os.makedirs(CONFIG["ckpt_dir"], exist_ok=True)
 # 1. NOISE SCHEDULE  (identical to forward_diffusion.py)
 # ─────────────────────────────────────────────
 T       = CONFIG["T"]
-betas   = torch.linspace(CONFIG["beta_start"], CONFIG["beta_end"], T, device=device)
-alphas  = 1.0 - betas
-alpha_bar = torch.cumprod(alphas, dim=0)
+from schedule import get_schedule
 
-sqrt_alpha_bar           = torch.sqrt(alpha_bar)
-sqrt_one_minus_alpha_bar = torch.sqrt(1.0 - alpha_bar)
+(betas, alpha_bar, sqrt_alpha_bar,
+ sqrt_one_minus_alpha_bar, _sqrt_recip_alpha,
+ _posterior_variance) = get_schedule("cosine", T, device=device)
+
+alphas = 1.0 - betas
 
 
 def q_sample(x_0: torch.Tensor,
@@ -109,34 +94,38 @@ class WindowDataset(Dataset):
     """
     Wraps numpy windows into a PyTorch Dataset.
 
-    Adds the channel dimension expected by the U-Net:
-        (N, 24) → (N, 1, 24)
+    Stores paired past (X) and future (y) windows:
+        X : (N, 24) → (N, 1, 24)  — conditioning context (past)
+        y : (N, 24) → (N, 1, 24)  — forecast target (future, will be noised)
     """
-    def __init__(self, data: np.ndarray):
-        # data shape: (N, 24) → store as (N, 1, 24)
-        self.data = torch.tensor(data, dtype=torch.float32).unsqueeze(1)
+    def __init__(self, X: np.ndarray, y: np.ndarray):
+        self.X = torch.tensor(X, dtype=torch.float32)   # (N, D, 24) — already correct shape
+        self.y = torch.tensor(y, dtype=torch.float32)   # (N, 1, 24) — already correct shape
 
     def __len__(self) -> int:
-        return len(self.data)
+        return len(self.X)
 
-    def __getitem__(self, idx: int) -> torch.Tensor:
-        return self.data[idx]   # (1, 24)
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.X[idx], self.y[idx]   # (1, 24), (1, 24)
 
 
 print("Loading data...")
 X_train = np.load("X_train.npy")
+y_train = np.load("y_train.npy")
 X_test  = np.load("X_test.npy")
+y_test  = np.load("y_test.npy")
 print(f"  X_train : {X_train.shape}  |  X_test : {X_test.shape}")
+print(f"  y_train : {y_train.shape}  |  y_test : {y_test.shape}")
 
-train_dataset = WindowDataset(X_train)
-test_dataset  = WindowDataset(X_test)
+train_dataset = WindowDataset(X_train, y_train)
+test_dataset  = WindowDataset(X_test,  y_test)
 
 train_loader = DataLoader(
     train_dataset,
     batch_size  = CONFIG["batch_size"],
     shuffle     = True,           # shuffle within training is fine — no temporal dependency
     num_workers = 0,              # set to 2–4 if on Linux
-    pin_memory  = True,
+    pin_memory  = False,
     drop_last   = True,           # avoids a partial batch that could skew loss
 )
 
@@ -145,7 +134,7 @@ test_loader = DataLoader(
     batch_size  = CONFIG["batch_size"],
     shuffle     = False,
     num_workers = 0,
-    pin_memory  = True,
+    pin_memory  = False,
     drop_last   = False,
 )
 
@@ -153,22 +142,34 @@ print(f"  Train batches : {len(train_loader)}  |  Test batches : {len(test_loade
 
 
 # ─────────────────────────────────────────────
-# 3. MODEL, OPTIMISER, SCHEDULER
+# 3. MODEL, EMA, OPTIMISER, SCHEDULER
 # ─────────────────────────────────────────────
-model = UNet1D(in_channels=1, init_ch=64, time_emb_dim=256).to(device)
+cfg = np.load("dataset_config.npy")
+D   = int(cfg[0])
+print(f"  Dataset: D={D} variates")
+
+model = UNet1D(in_channels=1, init_ch=128,
+               time_emb_dim=256, condition_channels=D).to(device)
 n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 print(f"Model parameters : {n_params:,}  ({n_params/1e6:.3f}M)")
+
+# EMA tracks a smoothed copy of the model weights.  The EMA model is not
+# trained directly — it is updated after every gradient step by blending the
+# current weights into the running average.  At inference, EMA weights produce
+# noticeably better samples than the raw model weights.
+ema_model = AveragedModel(
+    model,
+    multi_avg_fn=get_ema_multi_avg_fn(CONFIG["ema_decay"])
+)
 
 optimiser = torch.optim.Adam(model.parameters(), lr=CONFIG["lr"])
 
 # Cosine annealing LR schedule: decays lr smoothly to ~0 over all epochs
-# This is standard for diffusion models and prevents oscillation at convergence
 scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
     optimiser, T_max=CONFIG["epochs"], eta_min=1e-6
 )
 
 # Linear warmup: ramp lr from 0 → base_lr over first lr_warmup steps
-# Prevents large gradient updates in the first few batches (model is random)
 def warmup_lambda(step: int) -> float:
     if step < CONFIG["lr_warmup"]:
         return step / max(1, CONFIG["lr_warmup"])
@@ -190,7 +191,7 @@ def train_one_epoch(model, loader, optimiser) -> float:
       2. Apply closed-form forward diffusion → x_t, ε
       3. Predict noise: ε̂ = model(x_t, t)
       4. Loss = MSE(ε̂, ε)
-      5. Backprop + clip gradients + step optimiser
+      5. Backprop + clip gradients + step optimiser + update EMA
 
     Returns:
         mean loss over all batches
@@ -199,18 +200,19 @@ def train_one_epoch(model, loader, optimiser) -> float:
     model.train()
     total_loss = 0.0
 
-    for x_0 in loader:
-        x_0 = x_0.to(device)                    # (B, 1, 24)
-        B   = x_0.shape[0]
+    for x_past, y_future in loader:
+        x_past   = x_past.to(device)                 # (B, 1, 24) — conditioning context
+        y_future = y_future.to(device)               # (B, 1, 24) — what we're forecasting
+        B        = x_past.shape[0]
 
         # Sample random timesteps
-        t   = sample_timesteps(B)                # (B,)
+        t   = sample_timesteps(B)                    # (B,)
 
-        # Forward diffusion → noisy sample + ground-truth noise
-        x_t, eps = q_sample(x_0, t)             # (B,1,24), (B,1,24)
+        # Forward diffusion → noise the FUTURE window
+        x_t, eps = q_sample(y_future, t)             # (B,1,24), (B,1,24)
 
-        # Predict noise
-        eps_pred  = model(x_t, t)               # (B,1,24)
+        # Predict noise, conditioning on PAST window
+        eps_pred  = model(x_t, t, condition=x_past)  # (B,1,24)
 
         # Simplified DDPM loss: MSE between predicted and actual noise
         loss = F.mse_loss(eps_pred, eps)
@@ -223,6 +225,9 @@ def train_one_epoch(model, loader, optimiser) -> float:
         nn.utils.clip_grad_norm_(model.parameters(), CONFIG["grad_clip"])
 
         optimiser.step()
+
+        # Update EMA weights after every gradient step
+        ema_model.update_parameters(model)
 
         # Warmup scheduler steps every gradient update (not every epoch)
         if global_step < CONFIG["lr_warmup"]:
@@ -243,12 +248,13 @@ def validate(model, loader) -> float:
     model.eval()
     total_loss = 0.0
 
-    for x_0 in loader:
-        x_0  = x_0.to(device)
-        B    = x_0.shape[0]
-        t    = sample_timesteps(B)
-        x_t, eps = q_sample(x_0, t)
-        eps_pred = model(x_t, t)
+    for x_past, y_future in loader:
+        x_past   = x_past.to(device)
+        y_future = y_future.to(device)
+        B        = x_past.shape[0]
+        t        = sample_timesteps(B)
+        x_t, eps = q_sample(y_future, t)
+        eps_pred = model(x_t, t, condition=x_past)
         loss = F.mse_loss(eps_pred, eps)
         total_loss += loss.item()
 
@@ -300,21 +306,23 @@ for epoch in range(1, CONFIG["epochs"] + 1):
     if val_loss < best_val_loss:
         best_val_loss = val_loss
         torch.save({
-            "epoch"       : epoch,
-            "model_state" : model.state_dict(),
-            "optim_state" : optimiser.state_dict(),
-            "val_loss"    : val_loss,
-            "config"      : CONFIG,
+            "epoch"           : epoch,
+            "model_state"     : model.state_dict(),
+            "ema_model_state" : ema_model.module.state_dict(),
+            "optim_state"     : optimiser.state_dict(),
+            "val_loss"        : val_loss,
+            "config"          : CONFIG,
         }, os.path.join(CONFIG["ckpt_dir"], "best_model.pt"))
 
     # ── Periodic checkpoint ───────────────────
     if epoch % CONFIG["save_every"] == 0:
         torch.save({
-            "epoch"       : epoch,
-            "model_state" : model.state_dict(),
-            "optim_state" : optimiser.state_dict(),
-            "val_loss"    : val_loss,
-            "config"      : CONFIG,
+            "epoch"           : epoch,
+            "model_state"     : model.state_dict(),
+            "ema_model_state" : ema_model.module.state_dict(),
+            "optim_state"     : optimiser.state_dict(),
+            "val_loss"        : val_loss,
+            "config"          : CONFIG,
         }, os.path.join(CONFIG["ckpt_dir"], f"ckpt_epoch{epoch:03d}.pt"))
         print(f"  → Checkpoint saved: ckpt_epoch{epoch:03d}.pt")
 

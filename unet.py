@@ -1,4 +1,5 @@
 import math
+from pyexpat import model
 import numpy as np
 import torch
 import torch.nn as nn
@@ -115,24 +116,32 @@ class UpBlock(nn.Module):
 
 
 class UNet1D(nn.Module):
-    
     def __init__(self, in_channels: int = 1,
                  init_ch: int = 64,
-                 time_emb_dim: int = 256):
+                 time_emb_dim: int = 256,
+                 condition_channels: int = 1):   # ← add this
         super().__init__()
 
-        ch1 = init_ch        # 64
-        ch2 = init_ch * 2    # 128
-        ch3 = init_ch * 4    # 256
+        ch1 = init_ch
+        ch2 = init_ch * 2
+        ch3 = init_ch * 4
 
         self.time_emb = TimestepEmbedder(base_dim=128, time_emb_dim=time_emb_dim)
 
-        self.init_conv = nn.Conv1d(in_channels, ch1, kernel_size=3, padding=1)
+        # init_conv now takes (in_channels + condition_channels) as input
+        self.init_conv = nn.Conv1d(in_channels + condition_channels, ch1,
+                                   kernel_size=3, padding=1)   # ← was in_channels
 
         self.down1 = DownBlock(ch1, ch2, time_emb_dim)
         self.down2 = DownBlock(ch2, ch3, time_emb_dim)
 
         self.bottleneck1 = ResBlock1D(ch3, ch3, time_emb_dim)
+        self.bottleneck_attn = nn.MultiheadAttention(
+    embed_dim=ch3,
+    num_heads=4,
+    batch_first=True,
+    dropout=0.1
+)
         self.bottleneck2 = ResBlock1D(ch3, ch3, time_emb_dim)
 
         self.up1 = UpBlock(ch3, ch2, time_emb_dim)
@@ -141,23 +150,31 @@ class UNet1D(nn.Module):
         self.out_norm = nn.GroupNorm(num_groups=min(8, ch1), num_channels=ch1)
         self.out_conv = nn.Conv1d(ch1, in_channels, kernel_size=1)
 
-    def forward(self, x_t: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        
-        t_emb = self.time_emb(t)                    
+    def forward(self, x_t: torch.Tensor, t: torch.Tensor,
+                condition: torch.Tensor = None) -> torch.Tensor:   # ← add condition
 
-        x = self.init_conv(x_t)                    
-        x, skip1 = self.down1(x, t_emb)             
+        t_emb = self.time_emb(t)
 
-        x, skip2 = self.down2(x, t_emb)             
+        # Concatenate condition along channel dim before init_conv
+        if condition is not None:
+            x_t = torch.cat([x_t, condition], dim=1)   # (B, 2, 24)
 
-        x = self.bottleneck1(x, t_emb)              
-        x = self.bottleneck2(x, t_emb)             
+        x = self.init_conv(x_t)
+        x, skip1 = self.down1(x, t_emb)
+        x, skip2 = self.down2(x, t_emb)
 
-        x = self.up1(x, skip2, t_emb)               
-        x = self.up2(x, skip1, t_emb)               
+        # NEW
+        x = self.bottleneck1(x, t_emb)
+        x_t = x.permute(0, 2, 1)            # (B, L, C) for attention
+        x_t, _ = self.bottleneck_attn(x_t, x_t, x_t)
+        x = x_t.permute(0, 2, 1)            # back to (B, C, L)
+        x = self.bottleneck2(x, t_emb)
 
-        x = F.silu(self.out_norm(x))              
-        eps_pred = self.out_conv(x)               
+        x = self.up1(x, skip2, t_emb)
+        x = self.up2(x, skip1, t_emb)
+
+        x = F.silu(self.out_norm(x))
+        eps_pred = self.out_conv(x)
 
         return eps_pred
 
@@ -167,60 +184,40 @@ def count_parameters(model: nn.Module) -> int:
 
 
 def verify_architecture():
+    cfg = np.load("dataset_config.npy")
+    D   = int(cfg[0])
+    print(f"  Loaded D={D} from dataset_config.npy")   # D from dataset_config.npy
     print("=" * 55)
     print("ARCHITECTURE VERIFICATION")
     print("=" * 55)
 
-    model = UNet1D(in_channels=1, init_ch=64, time_emb_dim=256).to(device)
+    model = UNet1D(in_channels=1, init_ch=64,
+               time_emb_dim=256, condition_channels=D).to(device)
 
-    B  = 8
-    x_t = torch.randn(B, 1, 24, device=device)         
-    t   = torch.randint(0, 1000, (B,), device=device)    
+    B    = 4
+    x_t  = torch.randn(B, 1, 24, device=device)   # noisy target — always 1 channel
+    cond = torch.randn(B, D, 24, device=device)   # condition — D channels
+    t    = torch.randint(0, 1000, (B,), device=device)
 
     with torch.no_grad():
-        eps_pred = model(x_t, t)
+        eps_pred = model(x_t, t, condition=torch.zeros(B, D, 24, device=device))
+    print(f"  Unconditioned forward pass : {eps_pred.shape}")  # expect (4, 1, 24)
 
-    print(f"\n  Input  x_t   shape : {x_t.shape}")
-    print(f"  Input  t     shape : {t.shape}")
-    print(f"  Output ε̂    shape : {eps_pred.shape}")
-
+    eps_pred = model(x_t, t, condition=cond)
+    print(f"  Conditioned forward pass   : {eps_pred.shape}")  # expect (4, 1, 24)
     assert eps_pred.shape == x_t.shape, \
-        f"Shape mismatch! Got {eps_pred.shape}, expected {x_t.shape}"
-    print(f"\n  ✓ Output shape matches input shape: {eps_pred.shape}")
+        f"Shape mismatch: got {eps_pred.shape}, expected {x_t.shape}"
+
+    x_t_g  = torch.randn(B, 1, 24, device=device)
+    cond_g = torch.zeros(B, D, 24, device=device)
+    t_g    = torch.randint(0, 1000, (B,), device=device)
+    out    = model(x_t_g, t_g, condition=cond_g)
+    loss   = out.mean()
+    loss.backward()
+    print(f"  Backward pass OK — loss = {loss.item():.6f}")
 
     n_params = count_parameters(model)
-    print(f"  ✓ Trainable parameters: {n_params:,}  "
-          f"({n_params/1e6:.3f}M)")
-
-    x_t_g = torch.randn(B, 1, 24, device=device, requires_grad=False)
-    t_g   = torch.randint(0, 1000, (B,), device=device)
-    out   = model(x_t_g, t_g)
-    loss  = out.mean()
-    loss.backward()
-    print(f"  ✓ Backward pass OK — loss = {loss.item():.6f}")
-
-    print("\n  Sinusoidal embedding sanity check:")
-    embedder = TimestepEmbedder().to(device)
-    t_same  = torch.tensor([100, 100, 500], device=device)
-    embs    = embedder(t_same)
-    print(f"    emb(t=100) == emb(t=100) : "
-          f"{torch.allclose(embs[0], embs[1])} (should be True)")
-    print(f"    emb(t=100) == emb(t=500) : "
-          f"{torch.allclose(embs[0], embs[2])} (should be False)")
-
-    print("\n" + "=" * 55)
-    print("MODEL SUMMARY (torchinfo)")
-    print("=" * 55)
-    try:
-        summary(model,
-                input_data=[x_t, t],
-                col_names=["input_size", "output_size", "num_params"],
-                depth=3,
-                verbose=1)
-    except Exception:
-        print("  (torchinfo not installed — run: pip install torchinfo)")
-        print(f"  Total parameters: {n_params:,}")
-
+    print(f"  Trainable parameters : {n_params:,}  ({n_params/1e6:.2f}M)")
     return model
 
 def plot_sinusoidal_embeddings():
